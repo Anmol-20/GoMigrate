@@ -7,6 +7,14 @@ import (
 	"strings"
 )
 
+// SchemaQueryer is implemented by both *sql.DB and *sql.Conn. Recovery uses
+// a pinned connection so database selection, advisory locking, discovery and
+// subsequent DDL can remain on one MySQL session.
+type SchemaQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 type Schema struct {
 	Database string  `json:"database"`
 	Tables   []Table `json:"tables"`
@@ -80,7 +88,7 @@ type ForeignKey struct {
 // DiscoverSchema retrieves tables, columns, indexes and foreign keys.
 func DiscoverSchema(
 	ctx context.Context,
-	db *sql.DB,
+	db SchemaQueryer,
 ) (*Schema, error) {
 
 	schema := &Schema{
@@ -180,7 +188,7 @@ func DiscoverSchema(
 
 func discoverColumns(
 	ctx context.Context,
-	db *sql.DB,
+	db SchemaQueryer,
 	table *Table,
 ) error {
 
@@ -242,7 +250,7 @@ func discoverColumns(
 
 func discoverIndexes(
 	ctx context.Context,
-	db *sql.DB,
+	db SchemaQueryer,
 	table *Table,
 ) error {
 
@@ -356,7 +364,7 @@ ORDER BY index_name, seq_in_index
 
 func discoverForeignKeys(
 	ctx context.Context,
-	db *sql.DB,
+	db SchemaQueryer,
 	table *Table,
 ) error {
 

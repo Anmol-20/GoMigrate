@@ -138,6 +138,8 @@ func main() {
 	mux.HandleFunc("POST /api/v1/migration-plans/{id}/execute", migrationExecutionHandler.Execute)
 	mux.HandleFunc("GET /api/v1/migration-executions/{id}", migrationExecutionHandler.GetByID)
 	mux.HandleFunc("GET /api/v1/migration-executions/{id}/reconcile", migrationExecutionHandler.Reconcile)
+	mux.HandleFunc("GET /api/v1/migration-executions/{id}/recovery-assessment", migrationExecutionHandler.AssessRecovery)
+	mux.HandleFunc("POST /api/v1/migration-executions/{id}/recover", migrationExecutionHandler.Recover)
 	mux.HandleFunc("GET /api/v1/migration-executions/stale", migrationExecutionHandler.ListStale)
 
 	mux.HandleFunc(

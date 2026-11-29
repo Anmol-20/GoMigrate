@@ -1,22 +1,33 @@
 package handler
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
 	"strconv"
 
-	"github.com/Anmol-20/gomigrate/internal/migrationexecution"
-
 	"github.com/Anmol-20/gomigrate/internal/connection"
+	"github.com/Anmol-20/gomigrate/internal/migrationexecution"
 	"github.com/Anmol-20/gomigrate/internal/service"
 )
 
-type MigrationExecutionHandler struct {
-	service *service.MigrationExecutionService
+// MigrationExecutionServiceAPI is the service contract used by the HTTP
+// handler. Keeping it as an interface makes the handler independently testable.
+type MigrationExecutionServiceAPI interface {
+	Execute(ctx context.Context, planID int64) (*migrationexecution.Execution, error)
+	GetByID(ctx context.Context, id int64) (*migrationexecution.Execution, error)
+	StaleExecutionReport(ctx context.Context, olderThanMinutes int) ([]migrationexecution.Execution, error)
+	ReconcileExecution(ctx context.Context, executionID int64) (*service.ReconciliationReport, error)
+	AssessRecovery(ctx context.Context, sourceExecutionID int64) (*service.RecoveryAssessment, error)
+	Recover(ctx context.Context, sourceExecutionID int64) (*migrationexecution.Execution, error)
 }
 
-func NewMigrationExecutionHandler(svc *service.MigrationExecutionService) *MigrationExecutionHandler {
+type MigrationExecutionHandler struct {
+	service MigrationExecutionServiceAPI
+}
+
+func NewMigrationExecutionHandler(svc MigrationExecutionServiceAPI) *MigrationExecutionHandler {
 	return &MigrationExecutionHandler{service: svc}
 }
 
@@ -130,4 +141,83 @@ func (h *MigrationExecutionHandler) Reconcile(
 	}
 
 	writeJSON(w, http.StatusOK, report)
+}
+
+// AssessRecovery returns a read-only assessment for a failed execution.
+// An ineligible assessment is still a successful diagnostic response (200).
+func (h *MigrationExecutionHandler) AssessRecovery(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	id, err := parseExecutionID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid source execution ID")
+		return
+	}
+
+	assessment, err := h.service.AssessRecovery(r.Context(), id)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "Invalid source execution ID")
+		case errors.Is(err, sql.ErrNoRows):
+			writeError(w, http.StatusNotFound, "Recovery source execution or associated plan not found")
+		case errors.Is(err, connection.ErrNotFound):
+			writeError(w, http.StatusNotFound, "Target connection not found")
+		case errors.Is(err, migrationexecution.ErrRecoveryNotAllowed):
+			writeError(w, http.StatusConflict, "Execution is not an eligible recovery source")
+		default:
+			writeError(w, http.StatusInternalServerError, "Recovery assessment could not be completed")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, assessment)
+}
+
+// Recover explicitly starts a new recovery execution linked to the failed
+// source execution. The POST request itself is the caller's authorization.
+func (h *MigrationExecutionHandler) Recover(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	id, err := parseExecutionID(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid source execution ID")
+		return
+	}
+
+	execution, err := h.service.Recover(r.Context(), id)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "Invalid source execution ID")
+		case errors.Is(err, sql.ErrNoRows):
+			writeError(w, http.StatusNotFound, "Recovery source execution or associated plan not found")
+		case errors.Is(err, connection.ErrNotFound):
+			writeError(w, http.StatusNotFound, "Target connection not found")
+		case errors.Is(err, migrationexecution.ErrRecoveryNotAllowed),
+			errors.Is(err, migrationexecution.ErrRecoveryBlocked),
+			errors.Is(err, migrationexecution.ErrExecutionAlreadyActive),
+			errors.Is(err, migrationexecution.ErrPlanAlreadyClaimed):
+			writeError(w, http.StatusConflict, "Recovery cannot be started for this execution")
+		default:
+			writeError(w, http.StatusInternalServerError, "Recovery execution could not be started")
+		}
+		return
+	}
+
+	status := http.StatusAccepted
+	if execution.Status == migrationexecution.ExecutionFailed {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, execution)
+}
+
+func parseExecutionID(r *http.Request) (int64, error) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		return 0, errors.New("invalid execution ID")
+	}
+	return id, nil
 }

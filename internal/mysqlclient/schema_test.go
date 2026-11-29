@@ -1369,3 +1369,33 @@ func TestDiscoverSchemaContextDeadlineExceeded(t *testing.T) {
 		)
 	}
 }
+
+func TestDiscoverSchemaUsingPinnedConnection(t *testing.T) {
+	db, mock := newSchemaMock(t)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("open pinned connection: %v", err)
+	}
+	defer conn.Close()
+
+	mock.ExpectQuery("SELECT DATABASE\\(\\)").
+		WillReturnRows(sqlmock.NewRows([]string{"DATABASE()"}).AddRow("gomigrate_execution_test"))
+	mock.ExpectQuery("FROM information_schema.tables").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"table_name", "table_type", "engine", "table_collation", "character_set_name",
+		}))
+
+	schema, err := DiscoverSchema(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("DiscoverSchema with pinned connection returned error: %v", err)
+	}
+	if schema.Database != "gomigrate_execution_test" {
+		t.Fatalf("database = %q, want gomigrate_execution_test", schema.Database)
+	}
+	if len(schema.Tables) != 0 {
+		t.Fatalf("table count = %d, want 0", len(schema.Tables))
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}

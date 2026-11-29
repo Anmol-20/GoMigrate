@@ -23,9 +23,7 @@ type MigrationExecutionRepository interface {
 	TransitionOperation(ctx context.Context, executionID int64, operationID int, from, to, message string) error
 }
 
-var ErrExecutionAlreadyActive = errors.New(
-	"an execution is already active for this migration plan",
-)
+var ErrExecutionAlreadyActive = migrationexecution.ErrExecutionAlreadyActive
 
 type MySQLMigrationExecutionRepository struct{ db *sql.DB }
 

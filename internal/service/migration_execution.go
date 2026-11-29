@@ -17,6 +17,7 @@ type ExecutionPlanRepository interface {
 
 type ExecutionRepository interface {
 	Create(ctx context.Context, execution *migrationexecution.Execution) error
+	CreateRecovery(ctx context.Context, execution *migrationexecution.Execution) error
 	GetByID(ctx context.Context, id int64) (*migrationexecution.Execution, error)
 	TransitionExecution(ctx context.Context, id int64, from, to, message string) error
 	TransitionOperation(ctx context.Context, executionID int64, operationID int, from, to, message string) error
@@ -208,9 +209,8 @@ type RecoveryAssessment struct {
 	Operations []OperationReconciliation `json:"operations"`
 }
 
-// ReconcileExecution inspects only gomigrate_execution_test. CREATE_TABLE can be
-// verified by table existence; other operation types remain ambiguous until
-// object-level verification is implemented. No SQL is executed or retried.
+// ReconcileExecution performs read-only object-level verification against
+// gomigrate_execution_test. It never executes or retries migration SQL.
 func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, executionID int64) (*ReconciliationReport, error) {
 	if executionID <= 0 {
 		return nil, fmt.Errorf("%w: invalid execution ID", ErrInvalidInput)
@@ -246,8 +246,18 @@ func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, exec
 	if err != nil {
 		return nil, fmt.Errorf("discover validation schema: %w", err)
 	}
-	statuses := make(map[int]string, len(execution.Operations))
+	return buildReconciliationReport(execution, plan, schema, selected), nil
+}
 
+// buildReconciliationReport is shared by read-only assessment and the
+// recovery executor's locked preflight.
+func buildReconciliationReport(
+	execution *migrationexecution.Execution,
+	plan *migrationplan.Plan,
+	schema *mysqlclient.Schema,
+	selectedDatabase string,
+) *ReconciliationReport {
+	statuses := make(map[int]string, len(execution.Operations))
 	for _, op := range execution.Operations {
 		statuses[op.OperationID] = op.Status
 	}
@@ -255,7 +265,7 @@ func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, exec
 	report := &ReconciliationReport{
 		ExecutionID:        execution.ID,
 		PlanID:             execution.PlanID,
-		ValidationDatabase: selected,
+		ValidationDatabase: selectedDatabase,
 		ExecutionStatus:    execution.Status,
 		Operations:         make([]OperationReconciliation, 0, len(plan.Operations)),
 		Warning: "Read-only diagnostic. Schema findings compare persisted expected " +
@@ -265,11 +275,9 @@ func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, exec
 	}
 
 	for _, op := range plan.Operations {
-		item := reconcileOperation(op, schema, statuses[op.ID])
-		report.Operations = append(report.Operations, item)
+		report.Operations = append(report.Operations, reconcileOperation(op, schema, statuses[op.ID]))
 	}
-
-	return report, nil
+	return report
 }
 
 // AssessRecovery performs a read-only preflight for recovering a failed
@@ -278,7 +286,7 @@ func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, exec
 // Only FAILED executions with valid execution metadata are eligible as
 // recovery sources. Every operation is reconciled before a decision is made.
 //
-// PRESENT operations will be skipped by a future recovery executor.
+// PRESENT operations are skipped by Recover.
 // MISSING operations are candidates for execution.
 // MISMATCH, AMBIGUOUS, and unknown findings block recovery.
 //
@@ -300,6 +308,9 @@ func (s *MigrationExecutionService) AssessRecovery(
 		return nil, fmt.Errorf("load recovery source execution: %w", err)
 	}
 
+	if source == nil {
+		return nil, migrationexecution.ValidateRecoverySource(source, 0)
+	}
 	if err := migrationexecution.ValidateRecoverySource(
 		source,
 		source.PlanID,
@@ -388,4 +399,221 @@ func buildRecoveryAssessment(
 	)
 
 	return assessment
+}
+
+// Recover starts a separate recovery execution for a FAILED source execution.
+// It reconciles the complete schema while holding the validation database's
+// advisory lock, then skips PRESENT operations and executes only MISSING ones.
+func (s *MigrationExecutionService) Recover(
+	ctx context.Context,
+	sourceExecutionID int64,
+) (*migrationexecution.Execution, error) {
+	if sourceExecutionID <= 0 {
+		return nil, fmt.Errorf("%w: invalid source execution ID", ErrInvalidInput)
+	}
+
+	source, err := s.executions.GetByID(ctx, sourceExecutionID)
+	if err != nil {
+		return nil, fmt.Errorf("load recovery source execution: %w", err)
+	}
+	if source == nil {
+		return nil, migrationexecution.ValidateRecoverySource(source, 0)
+	}
+	if err := migrationexecution.ValidateRecoverySource(source, source.PlanID); err != nil {
+		return nil, err
+	}
+
+	plan, err := s.plans.GetByID(ctx, source.PlanID)
+	if err != nil {
+		return nil, fmt.Errorf("load persisted migration plan: %w", err)
+	}
+	if err := plan.Validate(); err != nil {
+		return nil, fmt.Errorf("validate persisted migration plan: %w", err)
+	}
+	if plan.TargetConnectionID <= 0 {
+		return nil, fmt.Errorf("migration plan has no target connection")
+	}
+
+	db, err := s.databases.OpenValidationDatabase(ctx, plan.TargetConnectionID)
+	if err != nil {
+		return nil, fmt.Errorf("open validation database: %w", err)
+	}
+	defer db.Close()
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned validation database connection: %w", err)
+	}
+	defer conn.Close()
+
+	const validationLockName = "gomigrate:execution:gomigrate_execution_test"
+	var lockAcquired sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", validationLockName).Scan(&lockAcquired); err != nil {
+		return nil, fmt.Errorf("acquire validation database lock: %w", err)
+	}
+	if !lockAcquired.Valid || lockAcquired.Int64 != 1 {
+		return nil, fmt.Errorf("validation database is busy; another migration execution holds the lock")
+	}
+	defer func() {
+		var released sql.NullInt64
+		_ = conn.QueryRowContext(context.Background(), "SELECT RELEASE_LOCK(?)", validationLockName).Scan(&released)
+	}()
+
+	var selectedDatabase string
+	if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&selectedDatabase); err != nil {
+		return nil, fmt.Errorf("verify validation database on pinned connection: %w", err)
+	}
+	if selectedDatabase != ExecutionDatabaseName {
+		return nil, fmt.Errorf(
+			"refusing recovery: validation connection selected database %q, expected %q",
+			selectedDatabase,
+			ExecutionDatabaseName,
+		)
+	}
+
+	// Re-read the source after acquiring the lock. The repository performs a
+	// final FOR UPDATE status/lineage check when it creates the recovery row.
+	source, err = s.executions.GetByID(ctx, sourceExecutionID)
+	if err != nil {
+		return nil, fmt.Errorf("reload recovery source execution: %w", err)
+	}
+	if err := migrationexecution.ValidateRecoverySource(source, plan.ID); err != nil {
+		return nil, err
+	}
+
+	schema, err := mysqlclient.DiscoverSchema(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("discover validation schema on pinned connection: %w", err)
+	}
+	report := buildReconciliationReport(source, plan, schema, selectedDatabase)
+	assessment := buildRecoveryAssessment(report)
+	if !assessment.Eligible {
+		return nil, fmt.Errorf("%w: %s", migrationexecution.ErrRecoveryBlocked, assessment.Reason)
+	}
+
+	// Persist a separate recovery execution only after the locked preflight
+	// confirms that at least one operation is MISSING and none are ambiguous.
+	parentID := source.ID
+	recovery := &migrationexecution.Execution{
+		PlanID:                plan.ID,
+		ExecutionKind:         migrationexecution.ExecutionKindRecovery,
+		RecoveryOfExecutionID: &parentID,
+	}
+	if err := s.executions.CreateRecovery(ctx, recovery); err != nil {
+		return nil, fmt.Errorf("create recovery execution: %w", err)
+	}
+
+	if err := s.executions.TransitionExecution(
+		ctx, recovery.ID,
+		migrationexecution.ExecutionPending,
+		migrationexecution.ExecutionRunning,
+		"",
+	); err != nil {
+		return nil, fmt.Errorf("start recovery execution: %w", err)
+	}
+
+	findingByOperationID := make(map[int]string, len(report.Operations))
+	for _, item := range report.Operations {
+		findingByOperationID[item.OperationID] = item.SchemaFinding
+	}
+
+	failRecovery := func(operationID int, operationIsRunning bool, cause error) (*migrationexecution.Execution, error) {
+		background := context.Background()
+		if operationID > 0 && operationIsRunning {
+			_ = s.executions.TransitionOperation(
+				background, recovery.ID, operationID,
+				migrationexecution.OperationRunning,
+				migrationexecution.OperationFailed,
+				cause.Error(),
+			)
+		}
+		for _, pending := range plan.Operations {
+			shouldSkip := pending.ID > operationID
+			if !operationIsRunning && pending.ID >= operationID {
+				shouldSkip = true
+			}
+			if operationID == 0 {
+				shouldSkip = true
+			}
+			if shouldSkip {
+				_ = s.executions.TransitionOperation(
+					background, recovery.ID, pending.ID,
+					migrationexecution.OperationPending,
+					migrationexecution.OperationSkipped,
+					"Skipped because an earlier recovery operation failed",
+				)
+			}
+		}
+		_ = s.executions.TransitionExecution(
+			background, recovery.ID,
+			migrationexecution.ExecutionRunning,
+			migrationexecution.ExecutionFailed,
+			cause.Error(),
+		)
+		result, getErr := s.executions.GetByID(background, recovery.ID)
+		if getErr != nil {
+			return nil, fmt.Errorf("recovery failed: %v; reload recovery record: %w", cause, getErr)
+		}
+		return result, nil
+	}
+
+	for _, op := range plan.Operations {
+		if err := ctx.Err(); err != nil {
+			return failRecovery(0, false, err)
+		}
+
+		switch findingByOperationID[op.ID] {
+		case findingPresent:
+			if err := s.executions.TransitionOperation(
+				ctx, recovery.ID, op.ID,
+				migrationexecution.OperationPending,
+				migrationexecution.OperationSkipped,
+				"Skipped because schema reconciliation confirmed the expected definition is already present",
+			); err != nil {
+				return failRecovery(op.ID, false, fmt.Errorf("record skipped operation %d: %w", op.ID, err))
+			}
+
+		case findingMissing:
+			if err := s.executions.TransitionOperation(
+				ctx, recovery.ID, op.ID,
+				migrationexecution.OperationPending,
+				migrationexecution.OperationRunning,
+				"",
+			); err != nil {
+				return failRecovery(op.ID, false, fmt.Errorf("start recovery operation %d: %w", op.ID, err))
+			}
+			if _, err := conn.ExecContext(ctx, op.SQL); err != nil {
+				return failRecovery(op.ID, true, fmt.Errorf("recovery operation %d failed: %w", op.ID, err))
+			}
+			if err := s.executions.TransitionOperation(
+				ctx, recovery.ID, op.ID,
+				migrationexecution.OperationRunning,
+				migrationexecution.OperationCompleted,
+				"",
+			); err != nil {
+				return failRecovery(op.ID, true, fmt.Errorf("record completion of recovery operation %d: %w", op.ID, err))
+			}
+
+		default:
+			// Findings were validated before persistence. This branch protects
+			// against an inconsistent in-memory report rather than executing SQL.
+			return failRecovery(op.ID, false, fmt.Errorf("%w: operation %d has unsupported finding %q", migrationexecution.ErrRecoveryBlocked, op.ID, findingByOperationID[op.ID]))
+		}
+	}
+
+	if err := s.executions.TransitionExecution(
+		ctx, recovery.ID,
+		migrationexecution.ExecutionRunning,
+		migrationexecution.ExecutionCompleted,
+		"",
+	); err != nil {
+		_ = s.executions.TransitionExecution(
+			context.Background(), recovery.ID,
+			migrationexecution.ExecutionRunning,
+			migrationexecution.ExecutionFailed,
+			err.Error(),
+		)
+		return nil, fmt.Errorf("complete recovery execution: %w", err)
+	}
+	return s.executions.GetByID(ctx, recovery.ID)
 }

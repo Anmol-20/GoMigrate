@@ -14,6 +14,8 @@ var (
 	ErrPlanAlreadyClaimed         = errors.New("migration plan has already been executed or claimed")
 	ErrInvalidExecutionKind       = errors.New("invalid migration execution kind")
 	ErrRecoveryNotAllowed         = errors.New("migration recovery is not allowed")
+	ErrRecoveryBlocked            = errors.New("migration recovery is blocked by schema reconciliation")
+	ErrExecutionAlreadyActive     = errors.New("an execution is already active for this migration plan")
 )
 
 const (

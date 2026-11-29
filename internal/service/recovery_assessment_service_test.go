@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"testing"
 
@@ -27,6 +28,13 @@ func (r *assessmentExecutionRepository) Create(
 	execution *migrationexecution.Execution,
 ) error {
 	return nil
+}
+
+func (r *assessmentExecutionRepository) CreateRecovery(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+) error {
+	return fmt.Errorf("unexpected recovery creation in this test")
 }
 
 func (r *assessmentExecutionRepository) GetByID(

@@ -45,6 +45,13 @@ func (r *isolationExecutionRepository) Create(
 	return nil
 }
 
+func (r *isolationExecutionRepository) CreateRecovery(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+) error {
+	return fmt.Errorf("unexpected recovery creation in this test")
+}
+
 func (r *isolationExecutionRepository) GetByID(
 	ctx context.Context,
 	id int64,

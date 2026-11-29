@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 
 	"github.com/Anmol-20/gomigrate/internal/mysqlclient"
 
@@ -55,7 +54,10 @@ func (s *MigrationExecutionService) Execute(ctx context.Context, planID int64) (
 		return nil, fmt.Errorf("migration plan has no target connection")
 	}
 
-	execution := &migrationexecution.Execution{PlanID: plan.ID}
+	execution := &migrationexecution.Execution{
+		PlanID:        plan.ID,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
 	if err := s.executions.Create(ctx, execution); err != nil {
 		return nil, fmt.Errorf("create execution record: %w", err)
 	}
@@ -184,6 +186,28 @@ type OperationReconciliation struct {
 	Explanation    string `json:"explanation"`
 }
 
+// RecoveryAssessment describes whether a failed execution can safely
+// proceed to a separate recovery execution.
+//
+// This is a read-only assessment. It does not create an execution record
+// or execute any migration SQL.
+type RecoveryAssessment struct {
+	SourceExecutionID int64 `json:"source_execution_id"`
+	PlanID            int64 `json:"plan_id"`
+
+	ValidationDatabase string `json:"validation_database"`
+
+	Eligible bool   `json:"eligible"`
+	Reason   string `json:"reason"`
+
+	AlreadyPresentOperationIDs []int `json:"already_present_operation_ids"`
+	MissingOperationIDs        []int `json:"missing_operation_ids"`
+
+	BlockingOperations []OperationReconciliation `json:"blocking_operations"`
+
+	Operations []OperationReconciliation `json:"operations"`
+}
+
 // ReconcileExecution inspects only gomigrate_execution_test. CREATE_TABLE can be
 // verified by table existence; other operation types remain ambiguous until
 // object-level verification is implemented. No SQL is executed or retried.
@@ -222,27 +246,146 @@ func (s *MigrationExecutionService) ReconcileExecution(ctx context.Context, exec
 	if err != nil {
 		return nil, fmt.Errorf("discover validation schema: %w", err)
 	}
-	tables := make(map[string]bool, len(schema.Tables))
-	for _, table := range schema.Tables {
-		tables[strings.ToLower(table.Name)] = true
-	}
 	statuses := make(map[int]string, len(execution.Operations))
+
 	for _, op := range execution.Operations {
 		statuses[op.OperationID] = op.Status
 	}
-	report := &ReconciliationReport{ExecutionID: execution.ID, PlanID: execution.PlanID, ValidationDatabase: selected, ExecutionStatus: execution.Status, Operations: make([]OperationReconciliation, 0, len(plan.Operations)), Warning: "Read-only diagnostic. Only CREATE_TABLE table existence is verified in this batch. Other schema changes are AMBIGUOUS. No SQL is executed, retried, or rolled back."}
+
+	report := &ReconciliationReport{
+		ExecutionID:        execution.ID,
+		PlanID:             execution.PlanID,
+		ValidationDatabase: selected,
+		ExecutionStatus:    execution.Status,
+		Operations:         make([]OperationReconciliation, 0, len(plan.Operations)),
+		Warning: "Read-only diagnostic. Schema findings compare persisted expected " +
+			"definitions with the current validation database. Legacy operations " +
+			"without expected definitions remain AMBIGUOUS. No SQL is executed, " +
+			"retried, or rolled back.",
+	}
+
 	for _, op := range plan.Operations {
-		item := OperationReconciliation{OperationID: op.ID, Type: op.Type, Table: op.Table, RecordedStatus: statuses[op.ID], SchemaFinding: "AMBIGUOUS", Explanation: "This operation type requires object-level schema verification, which is not included in this batch."}
-		if op.Type == "CREATE_TABLE" {
-			if tables[strings.ToLower(op.Table)] {
-				item.SchemaFinding = "PRESENT"
-				item.Explanation = "The table exists in the validation database; this alone does not prove every planned table definition detail."
-			} else {
-				item.SchemaFinding = "ABSENT"
-				item.Explanation = "The table does not exist in the validation database."
-			}
-		}
+		item := reconcileOperation(op, schema, statuses[op.ID])
 		report.Operations = append(report.Operations, item)
 	}
+
 	return report, nil
+}
+
+// AssessRecovery performs a read-only preflight for recovering a failed
+// execution.
+//
+// Only FAILED executions with valid execution metadata are eligible as
+// recovery sources. Every operation is reconciled before a decision is made.
+//
+// PRESENT operations will be skipped by a future recovery executor.
+// MISSING operations are candidates for execution.
+// MISMATCH, AMBIGUOUS, and unknown findings block recovery.
+//
+// This method never executes SQL and never creates an execution record.
+func (s *MigrationExecutionService) AssessRecovery(
+	ctx context.Context,
+	sourceExecutionID int64,
+) (*RecoveryAssessment, error) {
+	if sourceExecutionID <= 0 {
+		return nil, fmt.Errorf(
+			"%w: invalid source execution ID",
+			ErrInvalidInput,
+		)
+	}
+
+	// Step 1: Load and validate the original execution.
+	source, err := s.executions.GetByID(ctx, sourceExecutionID)
+	if err != nil {
+		return nil, fmt.Errorf("load recovery source execution: %w", err)
+	}
+
+	if err := migrationexecution.ValidateRecoverySource(
+		source,
+		source.PlanID,
+	); err != nil {
+		return nil, err
+	}
+
+	// Step 2: Reconcile the complete persisted plan against the
+	// isolated validation database.
+	report, err := s.ReconcileExecution(ctx, sourceExecutionID)
+	if err != nil {
+		return nil, fmt.Errorf("reconcile recovery source execution: %w", err)
+	}
+
+	// Recheck the status reported by reconciliation. Do not assess recovery
+	// if the execution's status changed between the two reads.
+	if report.ExecutionStatus != migrationexecution.ExecutionFailed {
+		return nil, fmt.Errorf(
+			"%w: source execution status changed during recovery assessment",
+			migrationexecution.ErrRecoveryNotAllowed,
+		)
+	}
+
+	return buildRecoveryAssessment(report), nil
+}
+func buildRecoveryAssessment(
+	report *ReconciliationReport,
+) *RecoveryAssessment {
+	assessment := &RecoveryAssessment{
+		SourceExecutionID:          report.ExecutionID,
+		PlanID:                     report.PlanID,
+		ValidationDatabase:         report.ValidationDatabase,
+		Eligible:                   false,
+		AlreadyPresentOperationIDs: make([]int, 0),
+		MissingOperationIDs:        make([]int, 0),
+		BlockingOperations:         make([]OperationReconciliation, 0),
+		Operations:                 report.Operations,
+	}
+
+	if len(report.Operations) == 0 {
+		assessment.Reason = "Recovery is not allowed because the plan contains no operations."
+		return assessment
+	}
+
+	for _, operation := range report.Operations {
+		switch operation.SchemaFinding {
+		case findingPresent:
+			assessment.AlreadyPresentOperationIDs = append(
+				assessment.AlreadyPresentOperationIDs,
+				operation.OperationID,
+			)
+
+		case findingMissing:
+			assessment.MissingOperationIDs = append(
+				assessment.MissingOperationIDs,
+				operation.OperationID,
+			)
+
+		default:
+			// MISMATCH, AMBIGUOUS, and unknown findings are all blocking.
+			assessment.BlockingOperations = append(
+				assessment.BlockingOperations,
+				operation,
+			)
+		}
+	}
+
+	if len(assessment.BlockingOperations) > 0 {
+		assessment.Reason = fmt.Sprintf(
+			"Recovery is blocked: %d operation(s) have MISMATCH, AMBIGUOUS, or unsupported schema findings.",
+			len(assessment.BlockingOperations),
+		)
+		return assessment
+	}
+
+	if len(assessment.MissingOperationIDs) == 0 {
+		assessment.Reason = "All operations are already present. No recovery execution is necessary."
+		return assessment
+	}
+
+	assessment.Eligible = true
+	assessment.Reason = fmt.Sprintf(
+		"Recovery is eligible. %d operation(s) are already present and %d operation(s) are missing.",
+		len(assessment.AlreadyPresentOperationIDs),
+		len(assessment.MissingOperationIDs),
+	)
+
+	return assessment
 }

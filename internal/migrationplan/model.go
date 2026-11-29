@@ -1,6 +1,7 @@
 package migrationplan
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -19,17 +20,18 @@ type Plan struct {
 }
 
 type Operation struct {
-	ID                 int      `json:"id"`
-	Type               string   `json:"type"`
-	Table              string   `json:"table"`
-	Description        string   `json:"description"`
-	SQL                string   `json:"sql"`
-	RiskLevel          string   `json:"risk_level"`
-	RequiresReview     bool     `json:"requires_review"`
-	RiskReason         string   `json:"risk_reason,omitempty"`
-	Warnings           []string `json:"warnings,omitempty"`
-	RollbackAssessment string   `json:"rollback_assessment"`
-	RollbackReason     string   `json:"rollback_reason,omitempty"`
+	ID                 int             `json:"id"`
+	Type               string          `json:"type"`
+	Table              string          `json:"table"`
+	Description        string          `json:"description"`
+	SQL                string          `json:"sql"`
+	RiskLevel          string          `json:"risk_level"`
+	RequiresReview     bool            `json:"requires_review"`
+	RiskReason         string          `json:"risk_reason,omitempty"`
+	Warnings           []string        `json:"warnings,omitempty"`
+	RollbackAssessment string          `json:"rollback_assessment"`
+	RollbackReason     string          `json:"rollback_reason,omitempty"`
+	ExpectedDefinition json.RawMessage `json:"expected_definition,omitempty"`
 }
 
 type PlanSummary struct {
@@ -114,6 +116,14 @@ func (p *Plan) Validate() error {
 			)
 		}
 
+		if len(operation.ExpectedDefinition) > 0 &&
+			!json.Valid(operation.ExpectedDefinition) {
+			return fmt.Errorf(
+				"operation %d has an invalid expected definition",
+				operation.ID,
+			)
+		}
+
 		// if operation.RollbackAssessment != RollbackSchemaOnly &&
 		// 	operation.RollbackAssessment != RollbackManual {
 		// 	return fmt.Errorf(
@@ -121,6 +131,7 @@ func (p *Plan) Validate() error {
 		// 		operation.ID, operation.RollbackAssessment,
 		// 	)
 		// }
+
 	}
 
 	return nil

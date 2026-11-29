@@ -131,6 +131,10 @@ func main() {
 		"POST /api/v1/migration-plans",
 		migrationPlanHandler.Generate,
 	)
+	mux.HandleFunc(
+		"GET /api/v1/migration-plans/{id}",
+		migrationPlanHandler.GetByID,
+	)
 	mux.HandleFunc("POST /api/v1/migration-plans/{id}/execute", migrationExecutionHandler.Execute)
 	mux.HandleFunc("GET /api/v1/migration-executions/{id}", migrationExecutionHandler.GetByID)
 	mux.HandleFunc("GET /api/v1/migration-executions/{id}/reconcile", migrationExecutionHandler.Reconcile)

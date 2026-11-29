@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Anmol-20/gomigrate/internal/migrationplan"
+	"github.com/Anmol-20/gomigrate/internal/mysqlclient"
 )
 
 // MySQLMigrationPlanRepository persists the exact plan snapshot that was
@@ -22,6 +23,103 @@ type MigrationPlanRepository interface {
 
 type MySQLMigrationPlanRepository struct {
 	db *sql.DB
+}
+
+// restoreExpectedDefinitionFieldOrder converts each raw expected definition
+// back into its original schema struct representation.
+//
+// MySQL JSON columns can reorder object keys. Since ExpectedDefinition uses
+// json.RawMessage, that reordered representation would otherwise change the
+// checksum when the stored plan is marshalled again.
+func restoreExpectedDefinitionFieldOrder(
+	plan *migrationplan.Plan,
+) error {
+	for i := range plan.Operations {
+		operation := &plan.Operations[i]
+
+		if len(operation.ExpectedDefinition) == 0 {
+			continue
+		}
+
+		var definition any
+
+		switch operation.Type {
+		case "CREATE_TABLE":
+			var value mysqlclient.Table
+			if err := json.Unmarshal(
+				operation.ExpectedDefinition,
+				&value,
+			); err != nil {
+				return fmt.Errorf(
+					"decode expected table definition for operation %d: %w",
+					operation.ID,
+					err,
+				)
+			}
+			definition = value
+
+		case "ADD_COLUMN", "MODIFY_COLUMN":
+			var value mysqlclient.Column
+			if err := json.Unmarshal(
+				operation.ExpectedDefinition,
+				&value,
+			); err != nil {
+				return fmt.Errorf(
+					"decode expected column definition for operation %d: %w",
+					operation.ID,
+					err,
+				)
+			}
+			definition = value
+
+		case "ADD_INDEX":
+			var value mysqlclient.Index
+			if err := json.Unmarshal(
+				operation.ExpectedDefinition,
+				&value,
+			); err != nil {
+				return fmt.Errorf(
+					"decode expected index definition for operation %d: %w",
+					operation.ID,
+					err,
+				)
+			}
+			definition = value
+
+		case "ADD_FOREIGN_KEY":
+			var value mysqlclient.ForeignKey
+			if err := json.Unmarshal(
+				operation.ExpectedDefinition,
+				&value,
+			); err != nil {
+				return fmt.Errorf(
+					"decode expected foreign key definition for operation %d: %w",
+					operation.ID,
+					err,
+				)
+			}
+			definition = value
+
+		default:
+			return fmt.Errorf(
+				"unsupported operation type %q while restoring expected definition",
+				operation.Type,
+			)
+		}
+
+		normalized, err := json.Marshal(definition)
+		if err != nil {
+			return fmt.Errorf(
+				"marshal expected definition for operation %d: %w",
+				operation.ID,
+				err,
+			)
+		}
+
+		operation.ExpectedDefinition = normalized
+	}
+
+	return nil
 }
 
 func NewMySQLMigrationPlanRepository(db *sql.DB) *MySQLMigrationPlanRepository {
@@ -107,6 +205,14 @@ func (r *MySQLMigrationPlanRepository) GetByID(ctx context.Context, id int64) (*
 	plan.TargetConnectionID = targetConnectionID
 	plan.Checksum = checksum
 	plan.CreatedAt = &createdAt
+
+	if err := restoreExpectedDefinitionFieldOrder(&plan); err != nil {
+		return nil, fmt.Errorf(
+			"restore expected definition field order: %w",
+			err,
+		)
+	}
+
 	if err := plan.Validate(); err != nil {
 		return nil, fmt.Errorf("validate stored migration plan: %w", err)
 	}

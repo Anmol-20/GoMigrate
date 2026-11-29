@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Anmol-20/gomigrate/internal/migrationexecution"
+
 	"github.com/Anmol-20/gomigrate/internal/connection"
 	"github.com/Anmol-20/gomigrate/internal/service"
 )
@@ -28,6 +30,14 @@ func (h *MigrationExecutionHandler) Execute(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			writeError(w, http.StatusBadRequest, "Invalid migration plan ID")
+			return
+		}
+		if errors.Is(err, migrationexecution.ErrPlanAlreadyClaimed) {
+			writeError(
+				w,
+				http.StatusConflict,
+				"Migration plan has already been executed or claimed",
+			)
 			return
 		}
 		if errors.Is(err, connection.ErrNotFound) {

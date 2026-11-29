@@ -1,6 +1,7 @@
 package migrationplan
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -65,12 +66,18 @@ func (g *Generator) Generate(
 			)
 		}
 
-		plan.addOperation(
+		expectedTable := table
+		expectedTable.ForeignKeys = nil
+
+		if err := plan.addOperation(
 			"CREATE_TABLE",
 			table.Name,
 			"Create table "+table.Name,
 			sql,
-		)
+			expectedTable,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Add missing columns and modify changed columns.
@@ -111,12 +118,15 @@ func (g *Generator) Generate(
 				definition,
 			)
 
-			plan.addOperation(
+			if err := plan.addOperation(
 				"ADD_COLUMN",
 				table.Name,
 				"Add column "+column.Name+" to "+table.Name,
 				sql,
-			)
+				column,
+			); err != nil {
+				return nil, err
+			}
 		}
 
 		// A column may have multiple differences (type, nullable, default).
@@ -154,12 +164,15 @@ func (g *Generator) Generate(
 				definition,
 			)
 
-			plan.addOperation(
+			if err := plan.addOperation(
 				"MODIFY_COLUMN",
 				table.Name,
 				"Modify column "+column.Name+" in "+table.Name,
 				sql,
-			)
+				column,
+			); err != nil {
+				return nil, err
+			}
 		}
 
 		// Table property differences require manual review.
@@ -204,12 +217,15 @@ func (g *Generator) Generate(
 				return nil, err
 			}
 
-			plan.addOperation(
+			if err := plan.addOperation(
 				"ADD_INDEX",
 				table.Name,
 				"Add index "+index.Name+" to "+table.Name,
 				sql,
-			)
+				index,
+			); err != nil {
+				return nil, err
+			}
 		}
 
 		// Changed index definitions need a more careful replacement plan.
@@ -300,12 +316,15 @@ func (g *Generator) Generate(
 				return nil, err
 			}
 
-			plan.addOperation(
+			if err := plan.addOperation(
 				"ADD_FOREIGN_KEY",
 				table.Name,
 				"Add foreign key "+fk.Name+" to "+table.Name,
 				sql,
-			)
+				fk,
+			); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -395,7 +414,8 @@ func (p *Plan) addOperation(
 	table string,
 	description string,
 	sql string,
-) {
+	expectedDefinition ...any,
+) error {
 	operation := Operation{
 		ID:          len(p.Operations) + 1,
 		Type:        operationType,
@@ -404,9 +424,25 @@ func (p *Plan) addOperation(
 		SQL:         sql,
 	}
 
+	if len(expectedDefinition) > 0 && expectedDefinition[0] != nil {
+		definition, err := json.Marshal(expectedDefinition[0])
+		if err != nil {
+			return fmt.Errorf(
+				"encode expected definition for operation %s on table %s: %w",
+				operationType,
+				table,
+				err,
+			)
+		}
+
+		operation.ExpectedDefinition = definition
+	}
+
 	classifyOperation(&operation)
 
 	p.Operations = append(p.Operations, operation)
+
+	return nil
 }
 
 type indexExpressionParser struct {

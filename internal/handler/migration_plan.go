@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/Anmol-20/gomigrate/internal/connection"
 	"github.com/Anmol-20/gomigrate/internal/service"
@@ -116,5 +118,53 @@ func (h *MigrationPlanHandler) Generate(
 	}
 
 	// Step 4: Return generated plan.
+	writeJSON(w, http.StatusOK, plan)
+}
+
+// GetByID retrieves a persisted migration plan.
+func (h *MigrationPlanHandler) GetByID(
+	w http.ResponseWriter,
+	r *http.Request,
+) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(
+			w,
+			http.StatusBadRequest,
+			"invalid migration plan ID",
+		)
+		return
+	}
+
+	plan, err := h.service.GetByID(r.Context(), id)
+	if err != nil {
+		log.Printf("migration plan retrieval error: %v", err)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			writeError(
+				w,
+				http.StatusNotFound,
+				"migration plan not found",
+			)
+
+		case errors.Is(err, service.ErrInvalidInput):
+			writeError(
+				w,
+				http.StatusBadRequest,
+				"invalid migration plan ID",
+			)
+
+		default:
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"migration plan retrieval failed",
+			)
+		}
+
+		return
+	}
+
 	writeJSON(w, http.StatusOK, plan)
 }

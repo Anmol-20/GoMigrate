@@ -94,6 +94,44 @@ func (s *MigrationPlanService) Generate(
 	return plan, nil
 }
 
+// GetByID retrieves a persisted migration plan by ID.
+func (s *MigrationPlanService) GetByID(
+	ctx context.Context,
+	id int64,
+) (*migrationplan.Plan, error) {
+
+	if id <= 0 {
+		return nil, fmt.Errorf(
+			"%w: migration plan ID must be positive",
+			ErrInvalidInput,
+		)
+	}
+
+	if s.planRepository == nil {
+		return nil, fmt.Errorf(
+			"migration plan repository is not configured",
+		)
+	}
+
+	plan, err := s.planRepository.GetByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"retrieve migration plan %d: %w",
+			id,
+			err,
+		)
+	}
+
+	if plan == nil {
+		return nil, fmt.Errorf(
+			"migration plan repository returned an empty result for ID %d",
+			id,
+		)
+	}
+
+	return plan, nil
+}
+
 // Compile-time check that the schema provider returns the expected schema type.
 var _ interface {
 	DiscoverSchema(context.Context, int64) (*mysqlclient.Schema, error)

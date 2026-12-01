@@ -17,10 +17,12 @@ import (
 )
 
 type recoveryTestExecutionRepository struct {
-	source          *migrationexecution.Execution
-	recovery        *migrationexecution.Execution
-	createdRecovery bool
-	operationCount  int
+	source                    *migrationexecution.Execution
+	recovery                  *migrationexecution.Execution
+	createdRecovery           bool
+	operationCount            int
+	failStartExecutionOnce    bool
+	failCompleteOperationOnce bool
 }
 
 func (r *recoveryTestExecutionRepository) Create(context.Context, *migrationexecution.Execution) error {
@@ -68,6 +70,10 @@ func (r *recoveryTestExecutionRepository) TransitionExecution(_ context.Context,
 	if r.recovery == nil || r.recovery.ID != id || r.recovery.Status != from {
 		return fmt.Errorf("unexpected execution transition %d: %s -> %s", id, from, to)
 	}
+	if r.failStartExecutionOnce && from == migrationexecution.ExecutionPending && to == migrationexecution.ExecutionRunning {
+		r.failStartExecutionOnce = false
+		return errors.New("simulated metadata database failure while starting recovery")
+	}
 	if err := migrationexecution.ValidExecutionTransition(from, to); err != nil {
 		return err
 	}
@@ -83,6 +89,10 @@ func (r *recoveryTestExecutionRepository) TransitionOperation(_ context.Context,
 	for i := range r.recovery.Operations {
 		op := &r.recovery.Operations[i]
 		if op.OperationID == operationID && op.Status == from {
+			if r.failCompleteOperationOnce && from == migrationexecution.OperationRunning && to == migrationexecution.OperationCompleted {
+				r.failCompleteOperationOnce = false
+				return errors.New("simulated metadata database failure while recording DDL completion")
+			}
 			if err := migrationexecution.ValidOperationTransition(from, to); err != nil {
 				return err
 			}
@@ -456,6 +466,293 @@ func TestRecoverRefusesUnexpectedDatabaseBeforeCreatingRecord(t *testing.T) {
 	}
 	if repo.createdRecovery {
 		t.Fatal("recovery record must not be created for an unexpected database")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestRecoverCancelsPendingRecordWhenStartTransitionFails(t *testing.T) {
+	db, mock := newRecoveryTestSQLMock(t)
+	expectRecoveryEmptySchema(mock)
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	repo := &recoveryTestExecutionRepository{
+		source:                 source,
+		failStartExecutionOnce: true,
+	}
+	service := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		repo,
+		&recoveryTestDatabaseProvider{db: db},
+	)
+
+	_, err := service.Recover(context.Background(), source.ID)
+	if err == nil || !strings.Contains(err.Error(), "start recovery execution") {
+		t.Fatalf("Recover error = %v, want start transition failure", err)
+	}
+	if !repo.createdRecovery {
+		t.Fatal("expected recovery record to be created before start transition")
+	}
+	if repo.recovery.Status != migrationexecution.ExecutionCancelled {
+		t.Fatalf("recovery status = %s, want CANCELLED", repo.recovery.Status)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestRecoverHandlesCompletionMetadataFailureAfterDDL(t *testing.T) {
+	db, mock := newRecoveryTestSQLMock(t)
+	expectRecoveryEmptySchema(mock)
+	mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE `customers` (`id` BIGINT NOT NULL)")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	repo := &recoveryTestExecutionRepository{
+		source:                    source,
+		failCompleteOperationOnce: true,
+	}
+	service := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		repo,
+		&recoveryTestDatabaseProvider{db: db},
+	)
+
+	execution, err := service.Recover(context.Background(), source.ID)
+	if err != nil {
+		t.Fatalf("Recover returned error: %v", err)
+	}
+	if execution.Status != migrationexecution.ExecutionFailed {
+		t.Fatalf("execution status = %s, want FAILED after metadata persistence failure", execution.Status)
+	}
+	if len(execution.Operations) != 1 ||
+		execution.Operations[0].Status != migrationexecution.OperationFailed {
+		t.Fatalf("operation should be recorded FAILED after completion metadata failure: %+v", execution.Operations)
+	}
+	if !strings.Contains(execution.ErrorMessage, "record completion of recovery operation") {
+		t.Fatalf("execution error message does not describe metadata failure: %q", execution.ErrorMessage)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestRecoverDoesNotCreateRecordWhenSchemaDiscoveryConnectionFails(t *testing.T) {
+	db, mock := newRecoveryTestSQLMock(t)
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT GET_LOCK(?, 0)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"GET_LOCK"}).AddRow(1))
+	expectDatabaseSelection(mock, ExecutionDatabaseName)
+	expectDatabaseSelection(mock, ExecutionDatabaseName)
+	mock.ExpectQuery("(?s)SELECT\\s+t\\.table_name,.*FROM information_schema\\.tables.*ORDER BY t\\.table_name").
+		WillReturnError(errors.New("connection reset by peer"))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	repo := &recoveryTestExecutionRepository{source: source}
+	service := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		repo,
+		&recoveryTestDatabaseProvider{db: db},
+	)
+
+	_, err := service.Recover(context.Background(), source.ID)
+	if err == nil || !strings.Contains(err.Error(), "discover validation schema") {
+		t.Fatalf("Recover error = %v, want schema discovery connection failure", err)
+	}
+	if repo.createdRecovery {
+		t.Fatal("recovery record must not be created when schema discovery fails")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestConcurrentRecoveriesOnlyOnePassesValidationLock(t *testing.T) {
+	dbWinner, mockWinner := newRecoveryTestSQLMock(t)
+	expectRecoveryEmptySchema(mockWinner)
+	mockWinner.ExpectExec(regexp.QuoteMeta("CREATE TABLE `customers` (`id` BIGINT NOT NULL)")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mockWinner.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	dbContender, mockContender := newRecoveryTestSQLMock(t)
+	mockContender.ExpectQuery(regexp.QuoteMeta("SELECT GET_LOCK(?, 0)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"GET_LOCK"}).AddRow(0))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	winnerRepo := &recoveryTestExecutionRepository{source: source}
+	contenderRepo := &recoveryTestExecutionRepository{source: source}
+	winnerService := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		winnerRepo,
+		&recoveryTestDatabaseProvider{db: dbWinner},
+	)
+	contenderService := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		contenderRepo,
+		&recoveryTestDatabaseProvider{db: dbContender},
+	)
+
+	type result struct {
+		execution *migrationexecution.Execution
+		err       error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	go func() {
+		<-start
+		execution, err := winnerService.Recover(context.Background(), source.ID)
+		results <- result{execution: execution, err: err}
+	}()
+	go func() {
+		<-start
+		execution, err := contenderService.Recover(context.Background(), source.ID)
+		results <- result{execution: execution, err: err}
+	}()
+	close(start)
+
+	first, second := <-results, <-results
+	var completed, busy int
+	for _, item := range []result{first, second} {
+		switch {
+		case item.err == nil && item.execution != nil &&
+			item.execution.Status == migrationexecution.ExecutionCompleted:
+			completed++
+		case item.err != nil && strings.Contains(item.err.Error(), "validation database is busy"):
+			busy++
+		default:
+			t.Fatalf("unexpected concurrent recovery result: %+v", item)
+		}
+	}
+	if completed != 1 || busy != 1 {
+		t.Fatalf("completed recoveries = %d, busy contenders = %d; want 1 each", completed, busy)
+	}
+	if !winnerRepo.createdRecovery || contenderRepo.createdRecovery {
+		t.Fatalf("unexpected recovery creation: winner=%v contender=%v",
+			winnerRepo.createdRecovery, contenderRepo.createdRecovery)
+	}
+	if err := mockWinner.ExpectationsWereMet(); err != nil {
+		t.Fatalf("winner SQL expectations: %v", err)
+	}
+	if err := mockContender.ExpectationsWereMet(); err != nil {
+		t.Fatalf("contender SQL expectations: %v", err)
+	}
+}
+
+func TestRecoverExistingProcessesPersistedRecoveryWithoutCreatingAnother(t *testing.T) {
+	db, mock := newRecoveryTestSQLMock(t)
+	expectRecoveryEmptySchema(mock)
+	mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE `customers` (`id` BIGINT NOT NULL)")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	parentID := source.ID
+	recovery := &migrationexecution.Execution{
+		ID: 99, PlanID: 2, Status: migrationexecution.ExecutionPending,
+		ExecutionKind:         migrationexecution.ExecutionKindRecovery,
+		RecoveryOfExecutionID: &parentID,
+		Operations: []migrationexecution.Operation{{
+			ExecutionID: 99, OperationID: 1, Type: "CREATE_TABLE",
+			Table: "customers", Status: migrationexecution.OperationPending,
+		}},
+	}
+	repo := &recoveryTestExecutionRepository{source: source, recovery: recovery}
+	svc := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		repo,
+		&recoveryTestDatabaseProvider{db: db},
+	)
+
+	result, err := svc.RecoverExisting(context.Background(), recovery.ID)
+	if err != nil {
+		t.Fatalf("RecoverExisting returned error: %v", err)
+	}
+	if result.ID != recovery.ID || result.Status != migrationexecution.ExecutionCompleted {
+		t.Fatalf("unexpected recovery execution: %+v", result)
+	}
+	if result.RecoveryOfExecutionID == nil || *result.RecoveryOfExecutionID != source.ID {
+		t.Fatalf("recovery lineage changed: %+v", result)
+	}
+	if repo.createdRecovery {
+		t.Fatal("RecoverExisting must not create another recovery execution")
+	}
+	if len(result.Operations) != 1 || result.Operations[0].Status != migrationexecution.OperationCompleted {
+		t.Fatalf("expected existing recovery operation to complete: %+v", result.Operations)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestRecoverExistingCancelsPendingRecordWhenValidationLockIsBusy(t *testing.T) {
+	db, mock := newRecoveryTestSQLMock(t)
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT GET_LOCK(?, 0)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"GET_LOCK"}).AddRow(0))
+
+	source := &migrationexecution.Execution{
+		ID: 10, PlanID: 2, Status: migrationexecution.ExecutionFailed,
+		ExecutionKind: migrationexecution.ExecutionKindInitial,
+	}
+	parentID := source.ID
+	recovery := &migrationexecution.Execution{
+		ID: 99, PlanID: 2, Status: migrationexecution.ExecutionPending,
+		ExecutionKind:         migrationexecution.ExecutionKindRecovery,
+		RecoveryOfExecutionID: &parentID,
+		Operations: []migrationexecution.Operation{{
+			ExecutionID: 99, OperationID: 1, Type: "CREATE_TABLE",
+			Table: "customers", Status: migrationexecution.OperationPending,
+		}},
+	}
+	repo := &recoveryTestExecutionRepository{source: source, recovery: recovery}
+	svc := NewMigrationExecutionService(
+		&recoveryTestPlanRepository{plan: newRecoveryTestPlan()},
+		repo,
+		&recoveryTestDatabaseProvider{db: db},
+	)
+
+	_, err := svc.RecoverExisting(context.Background(), recovery.ID)
+	if err == nil {
+		t.Fatal("expected lock contention error")
+	}
+	if recovery.Status != migrationexecution.ExecutionCancelled {
+		t.Fatalf("recovery status = %q, want CANCELLED", recovery.Status)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet SQL expectations: %v", err)

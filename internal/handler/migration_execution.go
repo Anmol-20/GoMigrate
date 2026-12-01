@@ -15,12 +15,17 @@ import (
 // MigrationExecutionServiceAPI is the service contract used by the HTTP
 // handler. Keeping it as an interface makes the handler independently testable.
 type MigrationExecutionServiceAPI interface {
-	Execute(ctx context.Context, planID int64) (*migrationexecution.Execution, error)
 	GetByID(ctx context.Context, id int64) (*migrationexecution.Execution, error)
 	StaleExecutionReport(ctx context.Context, olderThanMinutes int) ([]migrationexecution.Execution, error)
 	ReconcileExecution(ctx context.Context, executionID int64) (*service.ReconciliationReport, error)
 	AssessRecovery(ctx context.Context, sourceExecutionID int64) (*service.RecoveryAssessment, error)
-	Recover(ctx context.Context, sourceExecutionID int64) (*migrationexecution.Execution, error)
+}
+
+// QueuedMigrationExecutionServiceAPI is the asynchronous request contract.
+// The HTTP handlers use this instead of the legacy synchronous service methods.
+type QueuedMigrationExecutionServiceAPI interface {
+	QueueExecution(ctx context.Context, planID int64) (*migrationexecution.Execution, error)
+	QueueRecovery(ctx context.Context, sourceExecutionID int64) (*migrationexecution.Execution, error)
 }
 
 type MigrationExecutionHandler struct {
@@ -37,10 +42,19 @@ func (h *MigrationExecutionHandler) Execute(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "Invalid migration plan ID")
 		return
 	}
-	execution, err := h.service.Execute(r.Context(), id)
+	queuedService, ok := h.service.(QueuedMigrationExecutionServiceAPI)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "Asynchronous migration queue is unavailable")
+		return
+	}
+	execution, err := queuedService.QueueExecution(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidInput) {
 			writeError(w, http.StatusBadRequest, "Invalid migration plan ID")
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "Migration plan not found")
 			return
 		}
 		if errors.Is(err, migrationexecution.ErrPlanAlreadyClaimed) {
@@ -51,6 +65,10 @@ func (h *MigrationExecutionHandler) Execute(w http.ResponseWriter, r *http.Reque
 			)
 			return
 		}
+		if errors.Is(err, service.ErrQueueUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "Asynchronous migration queue is unavailable")
+			return
+		}
 		if errors.Is(err, connection.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "Target connection not found")
 			return
@@ -58,11 +76,7 @@ func (h *MigrationExecutionHandler) Execute(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, "Migration execution could not be started")
 		return
 	}
-	status := http.StatusAccepted
-	if execution.Status == "FAILED" {
-		status = http.StatusConflict
-	}
-	writeJSON(w, status, execution)
+	writeAcceptedExecution(w, execution)
 }
 
 func (h *MigrationExecutionHandler) GetByID(
@@ -187,7 +201,12 @@ func (h *MigrationExecutionHandler) Recover(
 		return
 	}
 
-	execution, err := h.service.Recover(r.Context(), id)
+	queuedService, ok := h.service.(QueuedMigrationExecutionServiceAPI)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "Asynchronous migration queue is unavailable")
+		return
+	}
+	execution, err := queuedService.QueueRecovery(r.Context(), id)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrInvalidInput):
@@ -201,17 +220,43 @@ func (h *MigrationExecutionHandler) Recover(
 			errors.Is(err, migrationexecution.ErrExecutionAlreadyActive),
 			errors.Is(err, migrationexecution.ErrPlanAlreadyClaimed):
 			writeError(w, http.StatusConflict, "Recovery cannot be started for this execution")
+		case errors.Is(err, service.ErrQueueUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "Asynchronous migration queue is unavailable")
 		default:
 			writeError(w, http.StatusInternalServerError, "Recovery execution could not be started")
 		}
 		return
 	}
 
-	status := http.StatusAccepted
-	if execution.Status == migrationexecution.ExecutionFailed {
-		status = http.StatusConflict
+	writeAcceptedExecution(w, execution)
+}
+
+type acceptedExecutionResponse struct {
+	ExecutionID           int64  `json:"execution_id"`
+	PlanID                int64  `json:"plan_id"`
+	Status                string `json:"status"`
+	ExecutionKind         string `json:"execution_kind"`
+	RecoveryOfExecutionID *int64 `json:"recovery_of_execution_id,omitempty"`
+	StatusURL             string `json:"status_url"`
+}
+
+func writeAcceptedExecution(w http.ResponseWriter, execution *migrationexecution.Execution) {
+	if execution == nil || execution.ID <= 0 || execution.Status != migrationexecution.ExecutionPending {
+		writeError(w, http.StatusInternalServerError, "Migration execution was not persisted in PENDING state")
+		return
 	}
-	writeJSON(w, status, execution)
+
+	statusURL := "/api/v1/migration-executions/" + strconv.FormatInt(execution.ID, 10)
+	w.Header().Set("Location", statusURL)
+	w.Header().Set("Retry-After", "2")
+	writeJSON(w, http.StatusAccepted, acceptedExecutionResponse{
+		ExecutionID:           execution.ID,
+		PlanID:                execution.PlanID,
+		Status:                execution.Status,
+		ExecutionKind:         execution.ExecutionKind,
+		RecoveryOfExecutionID: execution.RecoveryOfExecutionID,
+		StatusURL:             statusURL,
+	})
 }
 
 func parseExecutionID(r *http.Request) (int64, error) {

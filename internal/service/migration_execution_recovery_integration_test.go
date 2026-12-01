@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,6 +211,54 @@ func TestMySQLRecoveryIntegration(t *testing.T) {
 		len(assessment.BlockingOperations) != 0 {
 		t.Fatalf("unexpected live recovery assessment: %+v", assessment)
 	}
+
+	// Hold the same server-side advisory lock from a separate MySQL session.
+	// A competing recovery request must fail before creating a recovery row.
+	lockConn, err := validationDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("open advisory-lock holder connection: %v", err)
+	}
+	const validationLockName = "gomigrate:execution:gomigrate_execution_test"
+	var heldLock sql.NullInt64
+	if err := lockConn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", validationLockName).Scan(&heldLock); err != nil {
+		_ = lockConn.Close()
+		t.Fatalf("acquire integration advisory lock: %v", err)
+	}
+	if !heldLock.Valid || heldLock.Int64 != 1 {
+		_ = lockConn.Close()
+		t.Fatalf("integration test could not acquire advisory lock: %+v", heldLock)
+	}
+	lockReleased := false
+	defer func() {
+		if !lockReleased {
+			var released sql.NullInt64
+			_ = lockConn.QueryRowContext(context.Background(), "SELECT RELEASE_LOCK(?)", validationLockName).Scan(&released)
+		}
+		_ = lockConn.Close()
+	}()
+
+	if _, busyErr := recoveryService.Recover(ctx, sourceExecution.ID); busyErr == nil ||
+		!strings.Contains(busyErr.Error(), "validation database is busy") {
+		t.Fatalf("competing recovery error = %v, want validation database busy", busyErr)
+	}
+	var recoveryCount int
+	if err := metadataDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM migration_executions WHERE plan_id = ? AND execution_kind = 'RECOVERY'`,
+		plan.ID,
+	).Scan(&recoveryCount); err != nil {
+		t.Fatalf("count recovery records after lock contention: %v", err)
+	}
+	if recoveryCount != 0 {
+		t.Fatalf("lock contention created %d recovery record(s), want zero", recoveryCount)
+	}
+	var releasedLock sql.NullInt64
+	if err := lockConn.QueryRowContext(ctx, "SELECT RELEASE_LOCK(?)", validationLockName).Scan(&releasedLock); err != nil {
+		t.Fatalf("release integration advisory lock: %v", err)
+	}
+	if !releasedLock.Valid || releasedLock.Int64 != 1 {
+		t.Fatalf("integration advisory lock release result = %+v, want 1", releasedLock)
+	}
+	lockReleased = true
 
 	// Run the production recovery service. It must reconcile the live schema,
 	// skip the already-created parent table, and create only the child table.

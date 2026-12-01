@@ -33,12 +33,14 @@ func (r *isolationPlanRepository) GetByID(
 type isolationExecutionRepository struct {
 	execution            migrationexecution.Execution
 	operationTransitions int
+	createCalls          int
 }
 
 func (r *isolationExecutionRepository) Create(
 	ctx context.Context,
 	execution *migrationexecution.Execution,
 ) error {
+	r.createCalls++
 	execution.ID = 100
 	execution.Status = migrationexecution.ExecutionPending
 	r.execution = *execution
@@ -214,5 +216,60 @@ func TestExecuteRefusesUnexpectedDatabase(t *testing.T) {
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("SQL mock expectations were not met: %v", err)
+	}
+}
+
+func TestExecuteExistingProcessesPersistedExecutionWithoutCreatingAnother(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("create SQL mock: %v", err)
+	}
+	defer db.Close()
+
+	const lockName = "gomigrate:execution:gomigrate_execution_test"
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT GET_LOCK(?, 0)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"GET_LOCK"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT DATABASE()")).
+		WillReturnRows(sqlmock.NewRows([]string{"DATABASE()"}).AddRow(ExecutionDatabaseName))
+	mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE `existing_job_probe` (`id` BIGINT NOT NULL)")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT RELEASE_LOCK(?)")).
+		WithArgs(lockName).
+		WillReturnRows(sqlmock.NewRows([]string{"RELEASE_LOCK"}).AddRow(1))
+
+	plan := &migrationplan.Plan{
+		ID: 7, SourceConnectionID: 1, TargetConnectionID: 3,
+		SourceDatabase: "source_db", TargetDatabase: "target_db",
+		Operations: []migrationplan.Operation{{
+			ID: 1, Type: "CREATE_TABLE", Table: "existing_job_probe",
+			SQL:       "CREATE TABLE `existing_job_probe` (`id` BIGINT NOT NULL)",
+			RiskLevel: migrationplan.RiskMedium,
+		}},
+	}
+	repo := &isolationExecutionRepository{execution: migrationexecution.Execution{
+		ID: 700, PlanID: 7, ExecutionKind: migrationexecution.ExecutionKindInitial,
+		Status: migrationexecution.ExecutionPending,
+	}}
+	svc := NewMigrationExecutionService(
+		&isolationPlanRepository{plan: plan}, repo,
+		&isolationDatabaseProvider{db: db},
+	)
+
+	result, err := svc.ExecuteExisting(context.Background(), 700)
+	if err != nil {
+		t.Fatalf("ExecuteExisting returned error: %v", err)
+	}
+	if result.Status != migrationexecution.ExecutionCompleted {
+		t.Fatalf("execution status = %q, want COMPLETED", result.Status)
+	}
+	if repo.createCalls != 0 {
+		t.Fatalf("ExecuteExisting created %d execution records, want 0", repo.createCalls)
+	}
+	if repo.operationTransitions != 2 {
+		t.Fatalf("operation transitions = %d, want 2", repo.operationTransitions)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
 	}
 }

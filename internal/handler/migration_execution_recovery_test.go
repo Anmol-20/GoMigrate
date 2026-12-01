@@ -14,13 +14,14 @@ import (
 )
 
 type recoveryHandlerServiceStub struct {
-	assessment      *service.RecoveryAssessment
-	assessmentErr   error
-	recovery        *migrationexecution.Execution
-	recoveryErr     error
-	assessmentCalls int
-	recoveryCalls   int
-	lastExecutionID int64
+	assessment         *service.RecoveryAssessment
+	assessmentErr      error
+	recovery           *migrationexecution.Execution
+	recoveryErr        error
+	assessmentCalls    int
+	recoveryCalls      int
+	queueRecoveryCalls int
+	lastExecutionID    int64
 }
 
 func (s *recoveryHandlerServiceStub) Execute(context.Context, int64) (*migrationexecution.Execution, error) {
@@ -47,6 +48,16 @@ func (s *recoveryHandlerServiceStub) AssessRecovery(_ context.Context, id int64)
 
 func (s *recoveryHandlerServiceStub) Recover(_ context.Context, id int64) (*migrationexecution.Execution, error) {
 	s.recoveryCalls++
+	s.lastExecutionID = id
+	return s.recovery, s.recoveryErr
+}
+
+func (s *recoveryHandlerServiceStub) QueueExecution(context.Context, int64) (*migrationexecution.Execution, error) {
+	return nil, nil
+}
+
+func (s *recoveryHandlerServiceStub) QueueRecovery(_ context.Context, id int64) (*migrationexecution.Execution, error) {
+	s.queueRecoveryCalls++
 	s.lastExecutionID = id
 	return s.recovery, s.recoveryErr
 }
@@ -127,7 +138,7 @@ func TestRecoverHandlerReturnsAcceptedExecution(t *testing.T) {
 		recovery: &migrationexecution.Execution{
 			ID:                    12,
 			PlanID:                3,
-			Status:                migrationexecution.ExecutionCompleted,
+			Status:                migrationexecution.ExecutionPending,
 			ExecutionKind:         migrationexecution.ExecutionKindRecovery,
 			RecoveryOfExecutionID: &parentID,
 		},
@@ -140,11 +151,17 @@ func TestRecoverHandlerReturnsAcceptedExecution(t *testing.T) {
 	if recorder.Code != http.StatusAccepted {
 		t.Fatalf("expected status %d, got %d: %s", http.StatusAccepted, recorder.Code, recorder.Body.String())
 	}
-	if stub.recoveryCalls != 1 || stub.lastExecutionID != 7 {
-		t.Fatalf("unexpected service call: calls=%d executionID=%d", stub.recoveryCalls, stub.lastExecutionID)
+	if stub.queueRecoveryCalls != 1 || stub.lastExecutionID != 7 {
+		t.Fatalf("unexpected service call: calls=%d executionID=%d", stub.queueRecoveryCalls, stub.lastExecutionID)
 	}
 	if !strings.Contains(recorder.Body.String(), `"recovery_of_execution_id":7`) {
 		t.Fatalf("expected recovery lineage in response, got %s", recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Location"); got != "/api/v1/migration-executions/12" {
+		t.Fatalf("Location = %q", got)
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After = %q", got)
 	}
 }
 
@@ -158,7 +175,7 @@ func TestRecoverHandlerRejectsInvalidID(t *testing.T) {
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, recorder.Code)
 	}
-	if stub.recoveryCalls != 0 {
+	if stub.queueRecoveryCalls != 0 {
 		t.Fatal("service should not be called for an invalid ID")
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/Anmol-20/gomigrate/internal/jobqueue"
 	"github.com/Anmol-20/gomigrate/internal/migrationexecution"
 )
 
@@ -17,7 +18,9 @@ import (
 // from silently overwriting a newer state.
 type MigrationExecutionRepository interface {
 	Create(ctx context.Context, execution *migrationexecution.Execution) error
+	CreateQueued(ctx context.Context, execution *migrationexecution.Execution) error
 	CreateRecovery(ctx context.Context, execution *migrationexecution.Execution) error
+	CreateRecoveryQueued(ctx context.Context, execution *migrationexecution.Execution) error
 	GetByID(ctx context.Context, id int64) (*migrationexecution.Execution, error)
 	TransitionExecution(ctx context.Context, id int64, from, to, message string) error
 	TransitionOperation(ctx context.Context, executionID int64, operationID int, from, to, message string) error
@@ -30,6 +33,23 @@ type MySQLMigrationExecutionRepository struct{ db *sql.DB }
 func (r *MySQLMigrationExecutionRepository) CreateRecovery(
 	ctx context.Context,
 	execution *migrationexecution.Execution,
+) error {
+	return r.createRecovery(ctx, execution, false)
+}
+
+// CreateRecoveryQueued creates the recovery execution, its operation records,
+// and its durable RECOVER job in one metadata transaction.
+func (r *MySQLMigrationExecutionRepository) CreateRecoveryQueued(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+) error {
+	return r.createRecovery(ctx, execution, true)
+}
+
+func (r *MySQLMigrationExecutionRepository) createRecovery(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+	enqueue bool,
 ) error {
 	if execution == nil || execution.PlanID <= 0 {
 		return fmt.Errorf("valid recovery execution and plan ID are required")
@@ -176,7 +196,17 @@ func (r *MySQLMigrationExecutionRepository) CreateRecovery(
 		}
 	}
 
-	// Step 6: Commit the recovery execution and its operation records.
+	// Step 6: Optionally enqueue recovery in the same transaction. The
+	// synchronous compatibility path intentionally does not create a job.
+	if enqueue {
+		if _, err := jobqueue.EnqueueTx(
+			ctx, tx, executionID, jobqueue.TypeRecover,
+		); err != nil {
+			return fmt.Errorf("enqueue recovery execution: %w", err)
+		}
+	}
+
+	// Step 7: Commit the recovery execution, operation records, and optional job.
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit recovery execution: %w", err)
 	}
@@ -195,6 +225,23 @@ func NewMySQLMigrationExecutionRepository(db *sql.DB) *MySQLMigrationExecutionRe
 func (r *MySQLMigrationExecutionRepository) Create(
 	ctx context.Context,
 	execution *migrationexecution.Execution,
+) error {
+	return r.create(ctx, execution, false)
+}
+
+// CreateQueued creates an initial execution and its durable EXECUTE job in
+// the same metadata transaction as the plan claim and operation records.
+func (r *MySQLMigrationExecutionRepository) CreateQueued(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+) error {
+	return r.create(ctx, execution, true)
+}
+
+func (r *MySQLMigrationExecutionRepository) create(
+	ctx context.Context,
+	execution *migrationexecution.Execution,
+	enqueue bool,
 ) error {
 	if execution == nil || execution.PlanID <= 0 {
 		return fmt.Errorf("valid execution and plan ID are required")
@@ -327,7 +374,17 @@ func (r *MySQLMigrationExecutionRepository) Create(
 		}
 	}
 
-	// Step 6: Commit claim, execution and operation records together.
+	// Step 6: Optionally enqueue the initial execution in this transaction.
+	// Keeping this optional preserves the existing synchronous API path.
+	if enqueue {
+		if _, err := jobqueue.EnqueueTx(
+			ctx, tx, executionID, jobqueue.TypeExecute,
+		); err != nil {
+			return fmt.Errorf("enqueue initial execution: %w", err)
+		}
+	}
+
+	// Step 7: Commit claim, execution, operation records, and optional job together.
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit create execution: %w", err)
 	}

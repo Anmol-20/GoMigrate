@@ -41,3 +41,13 @@ The defaults are 1 and 3. The integration test is skipped during ordinary `go te
 5. The recovery execution is `COMPLETED`, has kind `RECOVERY`, and references the original failed execution.
 6. The original execution remains `FAILED` with its original operation history unchanged.
 7. A fresh schema discovery confirms both expected table definitions are `PRESENT`.
+
+
+## Additional lock-contention assertion (Stage 6F.3)
+
+Before the successful recovery, the integration test now acquires
+`gomigrate:execution:gomigrate_execution_test` on a separate pinned MySQL
+session. A competing call to `Recover` must return the validation-database-busy
+error, and a metadata query verifies that no RECOVERY execution row was
+created. The test then releases the lock and continues with the original
+successful recovery scenario.
